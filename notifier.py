@@ -518,38 +518,73 @@ def extract_json_object(text: str) -> dict[str, Any]:
     raise ValueError("Gemini 返回内容不是合法 JSON 对象")
 
 
+def discover_studio_models(api_key: str) -> list[str]:
+    """当内置模型名全部 404 时，动态查询 /v1beta/models 自动挑选可用的 Gemini Flash 模型。"""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(api_key, safe='')}"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as e:
+        print(f"[WARN] 动态发现 Gemini 模型失败: {e}", file=sys.stderr)
+        return []
+
+    excluded = ("embedding", "imagen", "veo", "tts", "audio", "live", "robotics", "aqa")
+    flash_models: list[str] = []
+    other_models: list[str] = []
+    for m in data.get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        methods = m.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        name = str(m.get("name") or "")
+        if not name.startswith("models/gemini-"):
+            continue
+        short = name[len("models/") :]
+        short_l = short.lower()
+        if any(ex in short_l for ex in excluded):
+            continue
+        if "flash" in short_l:
+            flash_models.append(short)
+        else:
+            other_models.append(short)
+
+    flash_models.sort(reverse=True)
+    other_models.sort(reverse=True)
+    return (flash_models + other_models)[:2]
+
+
 def summarize_with_gemini(
     notices: list[dict[str, Any]], today_str: str, api_key: str
 ) -> dict[str, Any]:
-    primary_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    models = [primary_model]
-    if primary_model != "gemini-2.0-flash":
-        models.append("gemini-2.0-flash")
+    primary_model = (
+        os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    )
+    studio_models = list(
+        dict.fromkeys(
+            [
+                primary_model,
+                "gemini-3.5-flash-lite",
+                "gemini-3-flash-preview",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash",
+            ]
+        )
+    )
 
-    vertex_v1 = (
-        "https://aiplatform.googleapis.com/v1/publishers/google/models/"
-        "{model}:generateContent?key={key}"
-    )
-    vertex_v1beta1 = (
-        "https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
-        "{model}:generateContent?key={key}"
-    )
     studio_v1beta = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         "{model}:generateContent?key={key}"
     )
+    vertex_v1 = (
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/"
+        "{model}:generateContent?key={key}"
+    )
 
-    # AQ. 前缀为 Google Cloud Vertex AI Express Mode Key，AIza 前缀为 AI Studio Key
-    endpoint_candidates: list[tuple[str, str, str]] = []
-    if api_key.startswith("AQ."):
-        for m in models:
-            endpoint_candidates.append(("vertex-v1", vertex_v1, m))
-        endpoint_candidates.append(("vertex-v1beta1", vertex_v1beta1, primary_model))
-        endpoint_candidates.append(("studio-v1beta", studio_v1beta, primary_model))
-    else:
-        for m in models:
-            endpoint_candidates.append(("studio-v1beta", studio_v1beta, m))
-        endpoint_candidates.append(("vertex-v1", vertex_v1, primary_model))
+    endpoint_candidates: list[tuple[str, str, str]] = [
+        ("studio-v1beta", studio_v1beta, m) for m in studio_models
+    ]
 
     prompt = (
         f"你是南京工业大学在校本科生的教务早报助手。今天是北京时间 {today_str}。\n"
@@ -599,7 +634,14 @@ def summarize_with_gemini(
     ).encode("utf-8")
 
     last_err: Exception | None = None
-    for label, tmpl, model in endpoint_candidates:
+    all_studio_404 = True
+    tried_models: set[tuple[str, str]] = set()
+
+    def _try_candidate(label: str, tmpl: str, model: str) -> dict[str, Any] | None:
+        nonlocal last_err, all_studio_404
+        if (label, model) in tried_models:
+            return None
+        tried_models.add((label, model))
         endpoint = tmpl.format(
             model=urllib.parse.quote(model, safe=""),
             key=urllib.parse.quote(api_key, safe=""),
@@ -622,6 +664,8 @@ def summarize_with_gemini(
             print(f"[INFO] Gemini 汇总成功（{label}/{model}）。")
             return sanitize_digest_payload(parsed, notices, today_str)
         except urllib.error.HTTPError as e:
+            if label == "studio-v1beta" and e.code != 404:
+                all_studio_404 = False
             err_body = ""
             try:
                 err_body = e.read().decode("utf-8", errors="replace")[:300]
@@ -630,12 +674,30 @@ def summarize_with_gemini(
             last_err = RuntimeError(f"Gemini ({label}/{model}) HTTP {e.code}: {err_body}")
             if e.code in (400, 401, 403, 404, 429, 500, 502, 503, 504):
                 print(f"[WARN] {last_err}，尝试下一个接口/模型...", file=sys.stderr)
-                continue
+                return None
             raise last_err from e
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as e:
+            if label == "studio-v1beta":
+                all_studio_404 = False
             last_err = e
             print(f"[WARN] Gemini ({label}/{model}) 调用失败: {e}，尝试下一个接口/模型...", file=sys.stderr)
-            continue
+            return None
+
+    for label, tmpl, model in endpoint_candidates:
+        result = _try_candidate(label, tmpl, model)
+        if result is not None:
+            return result
+
+    if all_studio_404:
+        discovered = discover_studio_models(api_key)
+        for model in discovered:
+            result = _try_candidate("studio-v1beta", studio_v1beta, model)
+            if result is not None:
+                return result
+
+    result = _try_candidate("vertex-v1", vertex_v1, primary_model)
+    if result is not None:
+        return result
 
     raise RuntimeError(f"所有 Gemini 模型调用均失败: {last_err}")
 
@@ -725,10 +787,12 @@ def escape_ics_text(text: str) -> str:
 
 
 def update_calendar_and_write_ics(
-    new_reminders: list[dict[str, str]], now_dt: datetime.datetime
+    new_reminders: list[dict[str, str]],
+    now_dt: datetime.datetime,
+    overwrite: bool = False,
 ) -> None:
     """合并保留最近 50 条待办并生成 RFC 5545 日历订阅文件 output/jwc.ics。"""
-    existing = load_calendar_events()
+    existing = [] if overwrite else load_calendar_events()
     merged: list[dict[str, str]] = []
     seen_ids: set[str] = set()
     for item in list(new_reminders) + existing:
@@ -1024,7 +1088,9 @@ def main() -> int:
         json.dumps(output_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    update_calendar_and_write_ics(output_payload["reminders"], now)
+    update_calendar_and_write_ics(
+        output_payload["reminders"], now, overwrite=is_initial_or_forced
+    )
 
     new_seen_ids = [n["id"] for n in all_notices] + list(seen_ids)
     save_seen_state(new_seen_ids, generated_at)
