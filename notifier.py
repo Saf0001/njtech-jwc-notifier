@@ -34,9 +34,12 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 OUTPUT_DIR = BASE_DIR / "output"
 SEEN_FILE = DATA_DIR / "seen_notices.json"
+CALENDAR_EVENTS_FILE = DATA_DIR / "calendar_events.json"
 LATEST_FILE = OUTPUT_DIR / "latest.json"
+ICS_FILE = OUTPUT_DIR / "jwc.ics"
 
 MAX_SEEN_IDS = 300
+MAX_CALENDAR_EVENTS = 50
 INITIAL_LOOKBACK_DAYS = 14
 MAX_CANDIDATES_PER_RUN = 12
 MAX_CONTENT_CHARS = 2500
@@ -523,6 +526,31 @@ def summarize_with_gemini(
     if primary_model != "gemini-2.0-flash":
         models.append("gemini-2.0-flash")
 
+    vertex_v1 = (
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/"
+        "{model}:generateContent?key={key}"
+    )
+    vertex_v1beta1 = (
+        "https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
+        "{model}:generateContent?key={key}"
+    )
+    studio_v1beta = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "{model}:generateContent?key={key}"
+    )
+
+    # AQ. 前缀为 Google Cloud Vertex AI Express Mode Key，AIza 前缀为 AI Studio Key
+    endpoint_candidates: list[tuple[str, str, str]] = []
+    if api_key.startswith("AQ."):
+        for m in models:
+            endpoint_candidates.append(("vertex-v1", vertex_v1, m))
+        endpoint_candidates.append(("vertex-v1beta1", vertex_v1beta1, primary_model))
+        endpoint_candidates.append(("studio-v1beta", studio_v1beta, primary_model))
+    else:
+        for m in models:
+            endpoint_candidates.append(("studio-v1beta", studio_v1beta, m))
+        endpoint_candidates.append(("vertex-v1", vertex_v1, primary_model))
+
     prompt = (
         f"你是南京工业大学在校本科生的教务早报助手。今天是北京时间 {today_str}。\n"
         "请阅读下方教务处公告列表（含正文和附件信息），帮我筛选并汇总：\n"
@@ -571,10 +599,10 @@ def summarize_with_gemini(
     ).encode("utf-8")
 
     last_err: Exception | None = None
-    for model in models:
-        endpoint = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{urllib.parse.quote(model, safe='')}:generateContent?key={urllib.parse.quote(api_key, safe='')}"
+    for label, tmpl, model in endpoint_candidates:
+        endpoint = tmpl.format(
+            model=urllib.parse.quote(model, safe=""),
+            key=urllib.parse.quote(api_key, safe=""),
         )
         req = urllib.request.Request(
             endpoint,
@@ -587,10 +615,11 @@ def summarize_with_gemini(
                 resp_data = json.loads(resp.read().decode("utf-8"))
             candidates = resp_data.get("candidates") or []
             if not candidates:
-                raise ValueError(f"Gemini ({model}) 未返回 candidates")
+                raise ValueError(f"Gemini ({label}/{model}) 未返回 candidates")
             parts = candidates[0].get("content", {}).get("parts", [])
             text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
             parsed = extract_json_object(text)
+            print(f"[INFO] Gemini 汇总成功（{label}/{model}）。")
             return sanitize_digest_payload(parsed, notices, today_str)
         except urllib.error.HTTPError as e:
             err_body = ""
@@ -598,14 +627,14 @@ def summarize_with_gemini(
                 err_body = e.read().decode("utf-8", errors="replace")[:300]
             except OSError:
                 pass
-            last_err = RuntimeError(f"Gemini ({model}) HTTP {e.code}: {err_body}")
-            if e.code in (404, 429, 500, 502, 503, 504):
-                print(f"[WARN] {last_err}，尝试备用模型...", file=sys.stderr)
+            last_err = RuntimeError(f"Gemini ({label}/{model}) HTTP {e.code}: {err_body}")
+            if e.code in (400, 401, 403, 404, 429, 500, 502, 503, 504):
+                print(f"[WARN] {last_err}，尝试下一个接口/模型...", file=sys.stderr)
                 continue
             raise last_err from e
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as e:
             last_err = e
-            print(f"[WARN] Gemini ({model}) 调用失败: {e}，尝试备用模型...", file=sys.stderr)
+            print(f"[WARN] Gemini ({label}/{model}) 调用失败: {e}，尝试下一个接口/模型...", file=sys.stderr)
             continue
 
     raise RuntimeError(f"所有 Gemini 模型调用均失败: {last_err}")
@@ -669,6 +698,96 @@ def build_fallback_digest(notices: list[dict[str, Any]], today_str: str) -> dict
         notices,
         today_str,
     )
+
+
+def load_calendar_events() -> list[dict[str, str]]:
+    if not CALENDAR_EVENTS_FILE.exists():
+        return []
+    try:
+        data = json.loads(CALENDAR_EVENTS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("events"), list):
+            return [e for e in data["events"] if isinstance(e, dict)]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return []
+
+
+def escape_ics_text(text: str) -> str:
+    return (
+        (text or "")
+        .replace("\\", "\\\\")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\n", "\\n")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+    )
+
+
+def update_calendar_and_write_ics(
+    new_reminders: list[dict[str, str]], now_dt: datetime.datetime
+) -> None:
+    """合并保留最近 50 条待办并生成 RFC 5545 日历订阅文件 output/jwc.ics。"""
+    existing = load_calendar_events()
+    merged: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for item in list(new_reminders) + existing:
+        rid = str(item.get("id") or "").strip()
+        if not rid or rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        merged.append(item)
+        if len(merged) >= MAX_CALENDAR_EVENTS:
+            break
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    CALENDAR_EVENTS_FILE.write_text(
+        json.dumps({"events": merged}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    dtstamp = now_dt.astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    ics_lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//NJTech JWC Notifier//CN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        "X-WR-CALNAME:南工大教务通知",
+        "X-WR-TIMEZONE:Asia/Shanghai",
+        "REFRESH-INTERVAL;VALUE=DURATION:PT6H",
+        "X-PUBLISHED-TTL:PT6H",
+    ]
+
+    for ev in merged:
+        remind_at = str(ev.get("remind_at") or "").strip()
+        try:
+            start_dt = datetime.datetime.strptime(remind_at, "%Y-%m-%d %H:%M")
+        except ValueError:
+            start_dt = now_dt.replace(tzinfo=None, hour=10, minute=0, second=0, microsecond=0)
+        end_dt = start_dt + datetime.timedelta(minutes=30)
+        uid = re.sub(r"[^A-Za-z0-9_.-]", "-", str(ev.get("id") or "item"))
+        ics_lines.extend(
+            [
+                "BEGIN:VEVENT",
+                f"UID:{uid}@jwc.njtech.edu.cn",
+                f"DTSTAMP:{dtstamp}",
+                f"DTSTART;TZID=Asia/Shanghai:{start_dt.strftime('%Y%m%dT%H%M00')}",
+                f"DTEND;TZID=Asia/Shanghai:{end_dt.strftime('%Y%m%dT%H%M00')}",
+                f"SUMMARY:{escape_ics_text(str(ev.get('title') or '【教务】新通知'))}",
+                f"DESCRIPTION:{escape_ics_text(str(ev.get('notes') or ''))}",
+                "BEGIN:VALARM",
+                "TRIGGER:-PT15M",
+                "ACTION:DISPLAY",
+                "DESCRIPTION:南工大教务提醒",
+                "END:VALARM",
+                "END:VEVENT",
+            ]
+        )
+
+    ics_lines.append("END:VCALENDAR")
+    ICS_FILE.write_bytes(("\r\n".join(ics_lines) + "\r\n").encode("utf-8"))
 
 
 def build_bark_endpoint(bark_key: str) -> str:
@@ -845,6 +964,8 @@ def main() -> int:
             json.dumps(output_payload, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        if not ICS_FILE.exists():
+            update_calendar_and_write_ics([], now)
         write_step_summary(output_payload, [])
         if bark_key and push_when_empty:
             send_bark_push(
@@ -903,6 +1024,7 @@ def main() -> int:
         json.dumps(output_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    update_calendar_and_write_ics(output_payload["reminders"], now)
 
     new_seen_ids = [n["id"] for n in all_notices] + list(seen_ids)
     save_seen_state(new_seen_ids, generated_at)
