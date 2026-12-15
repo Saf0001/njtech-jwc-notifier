@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,7 +43,7 @@ MAX_SEEN_IDS = 300
 MAX_CALENDAR_EVENTS = 50
 INITIAL_LOOKBACK_DAYS = 14
 MAX_CANDIDATES_PER_RUN = 12
-MAX_CONTENT_CHARS = 2500
+MAX_CONTENT_CHARS = 1200
 
 TEACHER_OR_NOISE_KEYWORDS = (
     "违规情况通报",
@@ -552,7 +553,7 @@ def discover_studio_models(api_key: str) -> list[str]:
 
     flash_models.sort(reverse=True)
     other_models.sort(reverse=True)
-    return (flash_models + other_models)[:2]
+    return (flash_models + other_models)[:3]
 
 
 def summarize_with_gemini(
@@ -566,9 +567,8 @@ def summarize_with_gemini(
             [
                 primary_model,
                 "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
                 "gemini-3-flash-preview",
-                "gemini-2.5-flash-lite",
-                "gemini-2.5-flash",
             ]
         )
     )
@@ -634,11 +634,10 @@ def summarize_with_gemini(
     ).encode("utf-8")
 
     last_err: Exception | None = None
-    all_studio_404 = True
     tried_models: set[tuple[str, str]] = set()
 
     def _try_candidate(label: str, tmpl: str, model: str) -> dict[str, Any] | None:
-        nonlocal last_err, all_studio_404
+        nonlocal last_err
         if (label, model) in tried_models:
             return None
         tried_models.add((label, model))
@@ -646,54 +645,68 @@ def summarize_with_gemini(
             model=urllib.parse.quote(model, safe=""),
             key=urllib.parse.quote(api_key, safe=""),
         )
-        req = urllib.request.Request(
-            endpoint,
-            data=body_bytes,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                resp_data = json.loads(resp.read().decode("utf-8"))
-            candidates = resp_data.get("candidates") or []
-            if not candidates:
-                raise ValueError(f"Gemini ({label}/{model}) 未返回 candidates")
-            parts = candidates[0].get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-            parsed = extract_json_object(text)
-            print(f"[INFO] Gemini 汇总成功（{label}/{model}）。")
-            return sanitize_digest_payload(parsed, notices, today_str)
-        except urllib.error.HTTPError as e:
-            if label == "studio-v1beta" and e.code != 404:
-                all_studio_404 = False
-            err_body = ""
+        max_attempts = 3 if label == "studio-v1beta" else 1
+        for attempt in range(1, max_attempts + 1):
+            req = urllib.request.Request(
+                endpoint,
+                data=body_bytes,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
             try:
-                err_body = e.read().decode("utf-8", errors="replace")[:300]
-            except OSError:
-                pass
-            last_err = RuntimeError(f"Gemini ({label}/{model}) HTTP {e.code}: {err_body}")
-            if e.code in (400, 401, 403, 404, 429, 500, 502, 503, 504):
-                print(f"[WARN] {last_err}，尝试下一个接口/模型...", file=sys.stderr)
+                with urllib.request.urlopen(req, timeout=90) as resp:
+                    resp_data = json.loads(resp.read().decode("utf-8"))
+                candidates = resp_data.get("candidates") or []
+                if not candidates:
+                    raise ValueError(f"Gemini ({label}/{model}) 未返回 candidates")
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+                parsed = extract_json_object(text)
+                print(f"[INFO] Gemini 汇总成功（{label}/{model}，第 {attempt} 次尝试）。")
+                return sanitize_digest_payload(parsed, notices, today_str)
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="replace")[:300]
+                except OSError:
+                    pass
+                last_err = RuntimeError(f"Gemini ({label}/{model}) HTTP {e.code}: {err_body}")
+                if e.code in (429, 503) and attempt < max_attempts:
+                    wait_s = 4 * attempt
+                    print(
+                        f"[WARN] {last_err}，{wait_s} 秒后重试 ({attempt}/{max_attempts})...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                if e.code in (400, 401, 403, 404, 429, 500, 502, 503, 504):
+                    print(f"[WARN] {last_err}，尝试下一个接口/模型...", file=sys.stderr)
+                    return None
+                raise last_err from e
+            except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as e:
+                last_err = e
+                if isinstance(e, TimeoutError) and attempt < max_attempts:
+                    wait_s = 4 * attempt
+                    print(
+                        f"[WARN] Gemini ({label}/{model}) 超时，{wait_s} 秒后重试 ({attempt}/{max_attempts})...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                print(f"[WARN] Gemini ({label}/{model}) 调用失败: {e}，尝试下一个接口/模型...", file=sys.stderr)
                 return None
-            raise last_err from e
-        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as e:
-            if label == "studio-v1beta":
-                all_studio_404 = False
-            last_err = e
-            print(f"[WARN] Gemini ({label}/{model}) 调用失败: {e}，尝试下一个接口/模型...", file=sys.stderr)
-            return None
+        return None
 
     for label, tmpl, model in endpoint_candidates:
         result = _try_candidate(label, tmpl, model)
         if result is not None:
             return result
 
-    if all_studio_404:
-        discovered = discover_studio_models(api_key)
-        for model in discovered:
-            result = _try_candidate("studio-v1beta", studio_v1beta, model)
-            if result is not None:
-                return result
+    discovered = discover_studio_models(api_key)
+    for model in discovered:
+        result = _try_candidate("studio-v1beta", studio_v1beta, model)
+        if result is not None:
+            return result
 
     result = _try_candidate("vertex-v1", vertex_v1, primary_model)
     if result is not None:
