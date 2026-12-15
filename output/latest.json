@@ -1,9 +1,45 @@
 {
-  "generated_at": "",
-  "batch_id": "",
-  "new_count": 0,
-  "has_important": false,
-  "push_title": "南工大教务早报（待首次运行）",
-  "push_body": "首次运行 GitHub Actions 后将自动生成最新汇总。",
-  "reminders": []
+  "generated_at": "2026-12-15T21:48:13+08:00",
+  "batch_id": "2026-12-15",
+  "new_count": 12,
+  "has_important": true,
+  "push_title": "南工大教务早报（12-15）：5项本科生相关",
+  "push_body": "【本科生关注/待办】\n1. [2026-12-15] 2026年秋季学期退役大学生士兵转专业资格审查拟通过名单公示\n   链接：https://jwc.njtech.edu.cn/info/1158/7087.htm\n2. [2026-12-08] 关于做好2027年泰兴产业学院实习实训申报工作的通知\n   链接：https://jwc.njtech.edu.cn/info/1160/7077.htm\n3. [2026-12-08] 关于2026年全国高校日语专业八级考试安排的通知\n   链接：https://jwc.njtech.edu.cn/info/1157/7074.htm\n4. [2026-12-03] 关于开展2026年秋季学期退役大学生士兵转专业工作的通知\n   链接：https://jwc.njtech.edu.cn/info/1158/7065.htm\n5. [2026-12-01] 关于2026-2027学年第一学期在校生重修和补修收费的通知\n   链接：https://jwc.njtech.edu.cn/info/1158/7064.htm\n\n【已略过】教师向/考试通报等共 7 条。",
+  "reminders": [
+    {
+      "id": "info-1158-7087",
+      "title": "【教务】2026年秋季学期退役大学生士兵转专业资格审查拟通过名单…",
+      "remind_at": "2026-12-15 10:00",
+      "deadline_text": "详见通知",
+      "notes": "发布日期：2026-12-15\n请打开通知核对具体时间节点与操作要求。\n原文：https://jwc.njtech.edu.cn/info/1158/7087.htm"
+    },
+    {
+      "id": "info-1160-7077",
+      "title": "【教务】2027年泰兴产业学院实习实训申报工作",
+      "remind_at": "2026-12-15 10:00",
+      "deadline_text": "详见通知",
+      "notes": "发布日期：2026-12-08\n请打开通知核对具体时间节点与操作要求。\n原文：https://jwc.njtech.edu.cn/info/1160/7077.htm"
+    },
+    {
+      "id": "info-1157-7074",
+      "title": "【教务】2026年全国高校日语专业八级考试安排",
+      "remind_at": "2026-12-15 10:00",
+      "deadline_text": "详见通知",
+      "notes": "发布日期：2026-12-08\n请打开通知核对具体时间节点与操作要求。\n原文：https://jwc.njtech.edu.cn/info/1157/7074.htm"
+    },
+    {
+      "id": "info-1158-7065",
+      "title": "【教务】2026年秋季学期退役大学生士兵转专业工作",
+      "remind_at": "2026-12-15 10:00",
+      "deadline_text": "详见通知",
+      "notes": "发布日期：2026-12-03\n请打开通知核对具体时间节点与操作要求。\n原文：https://jwc.njtech.edu.cn/info/1158/7065.htm"
+    },
+    {
+      "id": "info-1158-7064",
+      "title": "【教务】2026-2027学年第一学期在校生重修和补修收费",
+      "remind_at": "2026-12-15 10:00",
+      "deadline_text": "详见通知",
+      "notes": "发布日期：2026-12-01\n请打开通知核对具体时间节点与操作要求。\n原文：https://jwc.njtech.edu.cn/info/1158/7064.htm"
+    }
+  ]
 }
